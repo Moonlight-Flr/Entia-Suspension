@@ -1,0 +1,3 @@
+build/
+# Los GIF no se suben: cada uno pone los suyos (los de internet suelen tener dueño)
+gifs/*.gif

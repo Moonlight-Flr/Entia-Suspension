@@ -1,9 +1,13 @@
+// Suspensión — extensión para Entia
+// © 2026 Moonlight
+// SPDX-License-Identifier: MIT
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include "gifanim.h"
-#include "gifinfo.h"
+#include "gifdecode.h"
 
 #if defined(_WIN32)
     #define WIN32_LEAN_AND_MEAN
@@ -16,9 +20,8 @@
 #define FADE_OUT      0.5
 #define SHADOW        12                       // sombra suave alrededor (píxeles)
 #define MAX_GIFS      32
-#define MAX_FRAMES    2000
-#define MAX_MEMORY    (100.0 * 1024 * 1024)    // descomprimido: más que esto no se carga
 #define PATH_MAX_LEN  1024
+#define RETRY_AFTER   1.0                      // tras uno que no vale, el siguiente al segundo
 
 static const EntiaHost *host;
 static char  folder[PATH_MAX_LEN];
@@ -42,8 +45,51 @@ static FILE *OpenUtf8File(const char *path, const char *mode)
 
 static char names[MAX_GIFS][128];   // los .gif de la carpeta (por orden alfabético)
 static int  nameCount = 0, nextName = 0;
+static int (*chooser)(void) = NULL; // quién elige el siguiente (NULL: por turnos)
 
 static int CompareNames(const void *a, const void *b) { return strcmp(a, b); }
+
+// Los que no valen (no cumplen los límites o están dañados) no se vuelven a intentar, salvo que
+// cambie el archivo (se mira su tamaño). Y de los que se reducen, se avisa una sola vez
+#define MEMO_MAX 64
+typedef struct { char name[128]; long long size; char why[200]; } Memo;
+static Memo rejected[MEMO_MAX], rescaledSeen[MEMO_MAX];
+static int  rejectedCount = 0, rescaledCount = 0;
+
+static long long FileSize(const char *name)
+{
+    char path[PATH_MAX_LEN + 128];
+    snprintf(path, sizeof path, "%s%s", folder, name);
+    FILE *f = OpenUtf8File(path, "rb");
+    if (f == NULL) return -1;
+    fseek(f, 0, SEEK_END);
+    long long size = ftell(f);
+    fclose(f);
+    return size;
+}
+
+static bool InMemo(const Memo *list, int n, const char *name, long long size)
+{
+    for (int i = 0; i < n; i++)
+        if (list[i].size == size && strcmp(list[i].name, name) == 0) return true;
+    return false;
+}
+
+static void AddMemo(Memo *list, int *n, const char *name, long long size, const char *why)
+{
+    if (*n >= MEMO_MAX || InMemo(list, *n, name, size)) return;
+    snprintf(list[*n].name, sizeof list[*n].name, "%.127s", name);
+    snprintf(list[*n].why, sizeof list[*n].why, "%s", why != NULL ? why : "");
+    list[*n].size = size;
+    (*n)++;
+}
+
+const char *GifAnimRejectedWhy(const char *name)
+{
+    for (int i = 0; i < rejectedCount; i++)
+        if (strcmp(rejected[i].name, name) == 0) return rejected[i].why;
+    return NULL;
+}
 
 static void ListGifs(void)
 {
@@ -51,7 +97,8 @@ static void ListGifs(void)
 #if defined(_WIN32)
     char    pattern[PATH_MAX_LEN];
     wchar_t wpattern[PATH_MAX_LEN];
-    snprintf(pattern, sizeof pattern, "%s*.gif", folder);
+    int len = snprintf(pattern, sizeof pattern, "%s*.gif", folder);
+    if (len < 0 || len >= (int)sizeof pattern) return;   // ruta demasiado larga
     if (!MultiByteToWideChar(CP_UTF8, 0, pattern, -1, wpattern, PATH_MAX_LEN)) return;
     WIN32_FIND_DATAW found;
     HANDLE h = FindFirstFileW(wpattern, &found);
@@ -73,6 +120,12 @@ static void ListGifs(void)
     }
     closedir(dir);
 #endif
+    // Fuera los que ya se sabe que no valen
+    int kept = 0;
+    for (int i = 0; i < nameCount; i++)
+        if (rejectedCount == 0 || !InMemo(rejected, rejectedCount, names[i], FileSize(names[i])))
+            memmove(names[kept++], names[i], sizeof names[0]);
+    nameCount = kept;
     qsort(names, (size_t)nameCount, sizeof names[0], CompareNames);
 }
 
@@ -91,58 +144,57 @@ static void RemoveName(const char *name)
 
 // ---------- Un GIF descomprimido ----------
 
-typedef struct {
-    unsigned char *pixels;            // todos los fotogramas (de host->loadImage)
-    int            width, height, frameCount;
-    int            delays[MAX_FRAMES];
-} Gif;
+typedef GifData Gif;   // (gifdecode.h: todos los fotogramas, ya reducidos si hacía falta)
 
-static void FreeGif(Gif *g)
-{
-    if (g->pixels != NULL) host->freeImage(g->pixels);
-    g->pixels     = NULL;
-    g->frameCount = 0;
-}
+static void FreeGif(Gif *g) { GifDataFree(g); }
 
-// 1 = bien, 0 = no se pudo, -1 = demasiado grande. (Se puede llamar desde el hilo de fondo:
-// no toca nada compartido)
+// 0 = bien, o los GIF_PROBLEM_... (gifdecode.h). (Se puede llamar desde el hilo de fondo: no
+// toca nada compartido)
 static int LoadGif(const char *name, Gif *g)
 {
     char path[PATH_MAX_LEN + 128];
     snprintf(path, sizeof path, "%s%s", folder, name);
-    FILE *f = OpenUtf8File(path, "rb");
-    if (f == NULL) return 0;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    unsigned char *data = (n > 0 && n < (64L << 20)) ? malloc((size_t)n) : NULL;
-    if (data != NULL && fread(data, 1, (size_t)n, f) != (size_t)n) { free(data); data = NULL; }
-    fclose(f);
-    if (data == NULL) return 0;
-    int w = 0, h = 0;
-    int frames = GifReadInfo(data, (int)n, &w, &h, g->delays, MAX_FRAMES);
-    free(data);
-    if (frames <= 0 || w <= 0 || h <= 0) return 0;
-    if (frames > MAX_FRAMES || (double)w * h * 4.0 * frames > MAX_MEMORY) return -1;
-    int lw, lh, lf;
-    g->pixels = host->loadImage(path, &lw, &lh, &lf);
-    if (g->pixels == NULL) return 0;
-    g->width      = lw;
-    g->height     = lh;
-    g->frameCount = (lf < frames) ? lf : frames;
-    if (g->frameCount <= 0) { FreeGif(g); return 0; }
-    return 1;
+    return GifDecodeFile(path, g);
+}
+
+// ---------- Avisos ----------
+
+// El aviso (y, en 'why', solo el motivo, para recordarlo)
+static void ReportProblems(const char *name, const Gif *g, int problems, char *why, int whySize)
+{
+    char text[300];
+    int  limits = problems & (GIF_PROBLEM_FILE | GIF_PROBLEM_SIZE | GIF_PROBLEM_FRAMES);
+    if (limits == (GIF_PROBLEM_FILE | GIF_PROBLEM_SIZE | GIF_PROBLEM_FRAMES)) {
+        snprintf(why, (size_t)whySize, "no cumple ninguna especificación (peso, tamaño y fotogramas)");
+    } else if (limits != 0) {
+        char parts[3][80];
+        int  n = 0;
+        if (limits & GIF_PROBLEM_FILE)   snprintf(parts[n++], 80, "pesa %.0f MB (máx. %d)", g->fileMB, GIF_MAX_FILE_MB);
+        if (limits & GIF_PROBLEM_SIZE)   snprintf(parts[n++], 80, "mide %d×%d (máx. %d×%d)", g->sourceWidth, g->sourceHeight, GIF_MAX_SIDE, GIF_MAX_SIDE);
+        if (limits & GIF_PROBLEM_FRAMES) {
+            if (g->maxFrames >= GIF_MAX_FRAMES) snprintf(parts[n++], 80, "tiene %d fotogramas (máx. %d)", g->sourceFrames, g->maxFrames);
+            else snprintf(parts[n++], 80, "tiene %d fotogramas (máx. %d con ese tamaño)", g->sourceFrames, g->maxFrames);
+        }
+        snprintf(why, (size_t)whySize, "%s%s%s", parts[0], n > 1 ? " y " : "", n > 1 ? parts[1] : "");
+    } else {
+        snprintf(why, (size_t)whySize, "no es un GIF o está dañado");
+    }
+    snprintf(text, sizeof text, "«%.80s» no se usa: %s", name, why);
+    host->notice(text, 1);
 }
 
 // ---------- Preparar en segundo plano ----------
 
 static Gif prepared;                 // listo para mostrarse (pixels != NULL)
 
+static double retryAt = 0.0;          // tras uno que no vale, no se intenta otro hasta entonces
+static double Now(void);
+
 static struct {
     bool  busy;                      // hay uno preparándose
     char  name[128];
     Gif   gif;
-    int   result;
+    int   result;                    // 0 = bien, o los GIF_PROBLEM_...
 #if defined(_WIN32)
     HANDLE        thread;
     volatile LONG done;
@@ -152,14 +204,25 @@ static struct {
 static void Finish(void)             // (en el hilo principal) recoge el resultado
 {
     job.busy = false;
-    if (job.result == 1) { prepared = job.gif; job.gif.pixels = NULL; return; }
-    FreeGif(&job.gif);
-    if (job.result == -1) {
-        char text[200];
-        snprintf(text, sizeof text, "GIF demasiado grande, no se muestra: %.100s", job.name);
-        host->notice(text, 1);
+    if (job.result == 0) {
+        long long size = job.gif.rescaled ? FileSize(job.name) : 0;
+        if (job.gif.rescaled && !InMemo(rescaledSeen, rescaledCount, job.name, size)) {
+            char text[300];
+            snprintf(text, sizeof text, "«%.80s» es de %d×%d: se muestra reducido a %d×%d",
+                     job.name, job.gif.sourceWidth, job.gif.sourceHeight, job.gif.width, job.gif.height);
+            host->notice(text, 1);
+            AddMemo(rescaledSeen, &rescaledCount, job.name, size, NULL);
+        }
+        prepared = job.gif;
+        job.gif.pixels = NULL;
+        return;
     }
+    char why[200];
+    ReportProblems(job.name, &job.gif, job.result, why, sizeof why);
+    FreeGif(&job.gif);
+    AddMemo(rejected, &rejectedCount, job.name, FileSize(job.name), why);
     RemoveName(job.name);
+    retryAt = Now() + RETRY_AFTER;   // el siguiente, al segundo (para que se lea el aviso)
 }
 
 #if defined(_WIN32)
@@ -189,9 +252,15 @@ static void EnsureTicking(void);
 void GifAnimPrepare(void)
 {
     Poll();
-    if (prepared.pixels != NULL || job.busy || nameCount == 0) return;
-    snprintf(job.name, sizeof job.name, "%s", names[nextName]);
-    nextName = (nextName + 1) % nameCount;
+    if (prepared.pixels != NULL || job.busy || nameCount == 0 || Now() < retryAt) return;
+    int pick = nextName;
+    if (chooser != NULL) {
+        pick = chooser();
+        if (pick < 0 || pick >= nameCount) pick = 0;
+    } else {
+        nextName = (nextName + 1) % nameCount;
+    }
+    snprintf(job.name, sizeof job.name, "%.127s", names[pick]);
     memset(&job.gif, 0, sizeof job.gif);
     job.busy = true;
 #if defined(_WIN32)
@@ -211,6 +280,96 @@ void GifAnimPrepare(void)
 
 void GifAnimDropPrepared(void) { FreeGif(&prepared); }
 
+// ---------- Repuesto: «No hay GIF útiles» ----------
+// Si en la carpeta no hay ningún GIF que se pueda usar, sale esto en su lugar: un recuadro con
+// el aviso y una barra de carga que se mueve (dibujado aquí mismo, sin archivos)
+
+#define FB_W       384
+#define FB_H       216
+#define FB_FRAMES  24
+#define FB_DELAY   60
+
+// Letras de 5×7 (cada fila, 5 bits de izquierda a derecha): solo las que hacen falta
+static const struct { char c; unsigned char rows[7]; } FONT[] = {
+    { 'A', { 14, 17, 17, 31, 17, 17, 17 } }, { 'C', { 14, 17, 16, 16, 16, 17, 14 } },
+    { 'E', { 31, 16, 16, 30, 16, 16, 31 } }, { 'F', { 31, 16, 16, 30, 16, 16, 16 } },
+    { 'G', { 14, 17, 16, 23, 17, 17, 15 } }, { 'H', { 17, 17, 17, 31, 17, 17, 17 } },
+    { 'I', { 14,  4,  4,  4,  4,  4, 14 } }, { 'L', { 16, 16, 16, 16, 16, 16, 31 } },
+    { 'N', { 17, 25, 21, 19, 17, 17, 17 } }, { 'O', { 14, 17, 17, 17, 17, 17, 14 } },
+    { 'P', { 30, 17, 17, 30, 16, 16, 16 } }, { 'R', { 30, 17, 17, 30, 20, 18, 17 } },
+    { 'S', { 15, 16, 16, 14,  1,  1, 30 } }, { 'T', { 31,  4,  4,  4,  4,  4,  4 } },
+    { 'U', { 17, 17, 17, 17, 17, 17, 14 } }, { 'V', { 17, 17, 17, 17, 17, 10,  4 } },
+    { 'Y', { 17, 17, 10,  4,  4,  4,  4 } },
+};
+
+static void FbPixel(unsigned char *img, int x, int y, const unsigned char rgba[4])
+{
+    if (x < 0 || y < 0 || x >= FB_W || y >= FB_H) return;
+    memcpy(img + ((size_t)y * FB_W + x) * 4, rgba, 4);
+}
+
+static void FbRect(unsigned char *img, int x, int y, int w, int h, const unsigned char rgba[4])
+{
+    for (int j = y; j < y + h; j++)
+        for (int i = x; i < x + w; i++) FbPixel(img, i, j, rgba);
+}
+
+// Texto en mayúsculas (UTF-8: también "Ú"), centrado en 'y', con letras de 'scale' píxeles
+static void FbText(unsigned char *img, const char *text, int y, int scale, const unsigned char rgba[4])
+{
+    int chars = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) if ((*p & 0xC0) != 0x80) chars++;
+    int x = (FB_W - chars * 6 * scale + scale) / 2;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        if ((*p & 0xC0) == 0x80) continue;
+        bool accent = (p[0] == 0xC3 && p[1] == 0x9A);   // Ú
+        char c = accent ? 'U' : (char)*p;
+        for (size_t k = 0; k < sizeof FONT / sizeof FONT[0]; k++) {
+            if (FONT[k].c != c) continue;
+            for (int row = 0; row < 7; row++)
+                for (int col = 0; col < 5; col++)
+                    if (FONT[k].rows[row] & (16 >> col)) FbRect(img, x + col * scale, y + row * scale, scale, scale, rgba);
+            if (accent) {   // la tilde, encima
+                FbRect(img, x + 3 * scale, y - 3 * scale, scale, scale, rgba);
+                FbRect(img, x + 2 * scale, y - 2 * scale, scale, scale, rgba);
+            }
+        }
+        x += 6 * scale;
+    }
+}
+
+static bool MakeFallback(Gif *g)
+{
+    memset(g, 0, sizeof *g);
+    size_t frameBytes = (size_t)FB_W * FB_H * 4;
+    g->pixels = malloc(frameBytes * FB_FRAMES);
+    if (g->pixels == NULL) return false;
+    static const unsigned char back[4]   = {  40,  42,  48, 240 }, border[4] = {  92,  96, 108, 255 };
+    static const unsigned char text[4]   = { 236, 236, 242, 255 }, muted[4]  = { 160, 164, 176, 255 };
+    static const unsigned char accent[4] = {  96, 156, 240, 255 }, track[4]  = {  60,  63,  72, 255 };
+    const int barX = 62, barY = 150, barW = FB_W - 124, barH = 16, block = 72;
+    for (int f = 0; f < FB_FRAMES; f++) {
+        unsigned char *img = g->pixels + frameBytes * (size_t)f;
+        memset(img, 0, frameBytes);
+        FbRect(img, 2, 2, FB_W - 4, FB_H - 4, back);   // recuadro con borde (esquinas recortadas)
+        FbRect(img, 4, 0, FB_W - 8, 2, border);  FbRect(img, 4, FB_H - 2, FB_W - 8, 2, border);
+        FbRect(img, 0, 4, 2, FB_H - 8, border);  FbRect(img, FB_W - 2, 4, 2, FB_H - 8, border);
+        FbRect(img, 2, 2, 2, 2, border); FbRect(img, FB_W - 4, 2, 2, 2, border);
+        FbRect(img, 2, FB_H - 4, 2, 2, border); FbRect(img, FB_W - 4, FB_H - 4, 2, 2, border);
+        FbText(img, "NO HAY GIF \xC3\x9ATILES", 48, 3, text);
+        FbText(img, "REVISA LA CARPETA GIFS", 100, 2, muted);
+        FbRect(img, barX, barY, barW, barH, track);    // barra de carga: un bloque que avanza
+        int start = (barW + block) * f / FB_FRAMES - block;
+        for (int x = start; x < start + block; x++)
+            if (x >= 0 && x < barW) FbRect(img, barX + x, barY, 1, barH, accent);
+        g->delays[f] = FB_DELAY;
+    }
+    g->width = FB_W;
+    g->height = FB_H;
+    g->frameCount = FB_FRAMES;
+    return true;
+}
+
 // ---------- El que se ve ----------
 
 static struct {
@@ -221,11 +380,13 @@ static struct {
     double       hideAt;              // cuándo empieza a irse (0: hasta GifAnimHide)
     float        alpha;               // 0..1
     bool         fadingOut;
+    bool         preview;             // vista previa del tamaño: no se va por usar el ratón
     unsigned int loads;               // (para que el "serial" cambie también al cambiar de GIF)
 } cur;
 
 static bool   pendingShow = false;   // pedido, pero el GIF aún se está preparando
 static double pendingHold = 0.0;
+static bool   pendingPreview = false;
 
 static void Stop(void)
 {
@@ -244,8 +405,10 @@ static void Start(double now, double hold)
     cur.frame      = 0;
     cur.frameUntil = now + cur.gif.delays[0] / 1000.0;
     cur.hideAt     = hold > 0.0 ? now + hold : 0.0;
+    cur.preview    = pendingPreview;
     cur.loads++;
     pendingShow    = false;
+    pendingPreview = false;
 }
 
 // Avanza fundidos y fotogramas. Devuelve false si ya terminó
@@ -428,9 +591,10 @@ static void Tick(void)
     Poll();
     if (pendingShow && prepared.pixels != NULL) Start(now, pendingHold);
     if (pendingShow && prepared.pixels == NULL && !job.busy) {
-        if (nameCount > 0) GifAnimPrepare(); else pendingShow = false;
+        if (nameCount > 0) GifAnimPrepare();                    // (si el anterior no valía, al segundo)
+        else if (!MakeFallback(&prepared)) pendingShow = false; // ya no queda ninguno: el repuesto
     }
-    if (cur.showing && hideOnActivity && !cur.fadingOut && SystemIdleSeconds() < 0.5) cur.fadingOut = true;
+    if (cur.showing && hideOnActivity && !cur.preview && !cur.fadingOut && SystemIdleSeconds() < 0.5) cur.fadingOut = true;
     Advance(now, dt);
     UpdatePopup();
     if (!cur.showing && !pendingShow && !job.busy && popup != NULL) {   // nada que hacer: a dormir
@@ -528,14 +692,27 @@ void GifAnimShutdown(void)
 }
 
 bool GifAnimHasGifs(void)               { return nameCount > 0; }
+int  GifAnimCount(void)                 { return nameCount; }
+const char *GifAnimName(int index)      { return (index >= 0 && index < nameCount) ? names[index] : ""; }
+void GifAnimSetChooser(int (*choose)(void)) { chooser = choose; }
+void GifAnimRescan(void)                { ListGifs(); }
+
+int GifAnimFind(const char *name)
+{
+    for (int i = 0; i < nameCount; i++)
+        if (strcmp(names[i], name) == 0) return i;
+    return -1;
+}
 void GifAnimSetSizePercent(int percent) { sizePercent = percent; GifAnimReposition(); }
 void GifAnimHideOnActivity(bool on)     { hideOnActivity = on; }
 bool GifAnimShowing(void)               { return cur.showing || pendingShow; }
 
-void GifAnimShow(double hold)
+static void ShowNext(double hold, bool preview)
 {
-    if (nameCount == 0 && prepared.pixels == NULL) return;
     Poll();
+    pendingPreview = preview;
+    if (nameCount == 0 && prepared.pixels == NULL && !job.busy) MakeFallback(&prepared);   // ninguno vale
+    if (prepared.pixels == NULL && nameCount == 0 && !job.busy) return;
     if (prepared.pixels != NULL) {
         Start(Now(), hold);
     } else {
@@ -549,6 +726,23 @@ void GifAnimShow(double hold)
 #endif
 }
 
+void GifAnimShow(double hold) { ShowNext(hold, false); }
+
+void GifAnimPreview(double hold)
+{
+    if (cur.showing) {                     // ya se ve (o se está yendo): sigue, otra vez nítido
+        GifAnimKeep(hold);
+        cur.preview = true;
+    } else if (pendingShow) {
+        pendingHold    = hold;
+        pendingPreview = true;
+    } else {
+        ShowNext(hold, true);
+    }
+}
+
+bool GifAnimPreviewing(void) { return cur.showing ? cur.preview : (pendingShow && pendingPreview); }
+
 void GifAnimKeep(double hold)
 {
     if (pendingShow) { pendingHold = hold; return; }
@@ -559,7 +753,8 @@ void GifAnimKeep(double hold)
 
 void GifAnimHide(void)
 {
-    pendingShow = false;
+    pendingShow    = false;
+    pendingPreview = false;
     if (cur.showing) cur.fadingOut = true;
 }
 
@@ -576,8 +771,12 @@ void GifAnimFrame(const EntiaFrame *f, EntiaOverlay *overlay)
 #else
     // Fuera de Windows todo va con los fotogramas de Entia
     frameTime = f->time;
+    if (pendingShow && prepared.pixels == NULL && !job.busy) {
+        if (nameCount > 0) GifAnimPrepare();
+        else if (!MakeFallback(&prepared)) pendingShow = false;
+    }
     if (pendingShow && prepared.pixels != NULL) Start(f->time, pendingHold);
-    if (cur.showing && hideOnActivity && !cur.fadingOut && f->userActive) cur.fadingOut = true;
+    if (cur.showing && hideOnActivity && !cur.preview && !cur.fadingOut && f->userActive) cur.fadingOut = true;
     if (!Advance(f->time, f->dt)) return;
     int w, h;
     DisplaySize(&w, &h);

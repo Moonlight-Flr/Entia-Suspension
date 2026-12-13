@@ -1,3 +1,7 @@
+// Suspensión — extensión para Entia
+// © 2026 Moonlight
+// SPDX-License-Identifier: MIT
+
 #include <string.h>
 #include "gifinfo.h"
 

@@ -1,8 +1,12 @@
+// Entia — editor de diagramas entidad-relación
+// © 2026 Moonlight
+// SPDX-License-Identifier: MIT
+
 #ifndef ENTIA_EXTENSION_H
 #define ENTIA_EXTENSION_H
 
 // ============================================================================================
-//  Extensiones de Entia: interfaz pública (versión 1)
+//  Extensiones de Entia: interfaz pública (versión 2)
 // ============================================================================================
 //
 // Una extensión es una biblioteca (.dll en Windows, .so en Linux) en su propia carpeta:
@@ -22,12 +26,21 @@
 //
 // Este archivo es lo único que una extensión necesita de Entia: se copia tal cual en su
 // proyecto. Solo usa C estándar (sin raylib ni nada de Entia).
+//
+// Sus botones salen en la pestaña "Extensiones" de Entia (que solo aparece si hay alguna
+// instalada), cada extensión en su grupo, con su nombre.
+//
+// Versiones: host->api es la versión más nueva que entiende Entia, y extension->api la versión
+// con la que se compiló la extensión. Una extensión debe comprobar que host->api es al menos la
+// que necesita; Entia acepta extensiones de cualquier versión desde la 1 hasta la suya.
+//   1: interruptores, ajustes numéricos, imagen encima del lienzo
+//   2: + desplegables (EntiaChoice) y controles desactivados (isEnabled)
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define ENTIA_EXTENSION_API 1   // versión de esta interfaz
+#define ENTIA_EXTENSION_API 2   // versión de esta interfaz
 
 #if defined(_WIN32)
     #define ENTIA_EXPORT __declspec(dllexport)
@@ -37,7 +50,7 @@ extern "C" {
 
 // ---------- Lo que Entia ofrece a la extensión ----------
 typedef struct EntiaHost {
-    int         api;            // ENTIA_EXTENSION_API con la que se compiló Entia
+    int         api;            // versión más nueva de esta interfaz que entiende Entia
     const char *appVersion;     // "0.18"...
     const char *folder;         // carpeta de la extensión (UTF-8, con separador al final)
     void       *window;         // ventana principal (en Windows, su HWND)
@@ -74,7 +87,7 @@ typedef struct EntiaOverlay {
     int          drawHeight;
 } EntiaOverlay;
 
-// Interruptor que aparece en la pestaña Opciones. Entia cambia 'on' al pulsarlo y avisa con
+// Interruptor (un botón que se enciende y se apaga). Entia cambia 'on' al pulsarlo y avisa con
 // onToggle (la extensión decide qué hacer y si lo guarda)
 typedef struct EntiaToggle {
     const char *label;     // corto (cabe en un botón)
@@ -84,7 +97,7 @@ typedef struct EntiaToggle {
 
 #define ENTIA_MAX_TOGGLES 4   // por extensión
 
-// Ajuste numérico en la pestaña Opciones: su nombre y debajo  [−] valor [+]  (mantener
+// Ajuste numérico: su nombre y debajo  [−] valor [+]  (mantener
 // pulsado repite). Entia cambia 'value' (dentro de min..max, de step en step) y avisa con
 // onNumber
 typedef struct EntiaNumber {
@@ -96,6 +109,22 @@ typedef struct EntiaNumber {
 } EntiaNumber;
 
 #define ENTIA_MAX_NUMBERS 2   // por extensión
+
+// Desplegable (versión 2): su nombre y debajo la opción elegida; al pulsarlo se abre la lista.
+// Al elegir una (también la que ya estaba elegida), Entia llama a onChoice: si devuelve 1, la
+// acepta (pasa a 'selected' y la lista se cierra); si devuelve 0, la rechaza (la lista sigue
+// abierta con la que había; por ejemplo, si para esa opción la extensión abre una ventana y se
+// cancela). Esc o un clic fuera cierran la lista sin llamar a nada
+typedef struct EntiaChoice {
+    const char        *label;          // corto ("GIF")
+    const char        *tooltip;
+    const char *const *options;        // los textos de las opciones (cortos)
+    int                optionCount;    // de 2 a ENTIA_MAX_OPTIONS
+    int                selected;
+} EntiaChoice;
+
+#define ENTIA_MAX_CHOICES 2   // por extensión
+#define ENTIA_MAX_OPTIONS 8   // por desplegable
 
 // ---------- La extensión ----------
 typedef struct EntiaExtension {
@@ -119,7 +148,21 @@ typedef struct EntiaExtension {
 
     // Al cerrar Entia (puede ser NULL): liberar lo suyo y dejar el sistema como estaba
     void (*shutdown)(void);
+
+    // ----- Desde la versión 2 (con api = 1, Entia no mira lo que sigue) -----
+    EntiaChoice *choices;       // sus desplegables (o NULL)
+    int          choiceCount;   // como mucho ENTIA_MAX_CHOICES
+    int (*onChoice)(int index, int option);   // 1 = aceptar, 0 = rechazar (puede ser NULL: acepta)
+
+    // ¿Está disponible este control? (puede ser NULL: todos lo están). Uno no disponible sale
+    // en gris y no se puede pulsar; por ejemplo, el tamaño mientras la extensión está apagada.
+    // Entia lo pregunta en cada fotograma: tiene que ser rápido
+    int (*isEnabled)(int kind, int index);    // kind: ENTIA_CONTROL_...; index: entre los suyos
 } EntiaExtension;
+
+#define ENTIA_CONTROL_TOGGLE 0
+#define ENTIA_CONTROL_NUMBER 1
+#define ENTIA_CONTROL_CHOICE 2
 
 // La única función que exporta la biblioteca. Devuelve NULL si no puede funcionar
 typedef const EntiaExtension *(*EntiaExtensionLoadFn)(const EntiaHost *host);
